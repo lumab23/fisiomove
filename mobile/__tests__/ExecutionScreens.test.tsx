@@ -4,7 +4,13 @@ import {
   lastNativeAlert,
 } from '../test-utils/nativeAlerts';
 import React from 'react';
-import { AppState, Image, Text } from 'react-native';
+import {
+  AccessibilityInfo,
+  AppState,
+  Image,
+  Text,
+  Vibration,
+} from 'react-native';
 import ReactTestRenderer, { act } from 'react-test-renderer';
 import { ApiError } from '../src/api/errors';
 import { appDependencies } from '../src/app/dependencies';
@@ -535,7 +541,7 @@ test('execution shows the item, the guidance and the source as published', async
   expect(hasText('Seu braço esquerdo')).toBe(true);
   expect(hasText('Série 1 de 2')).toBe(true);
   expect(hasText('Mantenha as costas apoiadas.')).toBe(true);
-  expect(hasText('Fonte: OpenExerciseBase (CC BY-NC 4.0)')).toBe(true);
+  expect(hasText('Fonte: OpenExerciseBase (CC BY-NC 4.0)')).toBe(false);
   expect(
     app.root.findAll(
       node =>
@@ -635,7 +641,7 @@ test('"Como fazer" pauses and shows only the snapshot and professional texts', a
   ).toBe(true);
   expect(hasText('Mantenha as costas apoiadas.')).toBe(true);
   expect(hasText('Faça devagar.')).toBe(true);
-  expect(hasText('Fonte: OpenExerciseBase (CC BY-NC 4.0)')).toBe(true);
+  expect(hasText('Fonte: OpenExerciseBase (CC BY-NC 4.0)')).toBe(false);
   // No corrective text invented by the app (RN18).
   expect(hasText('Volte à posição inicial.')).toBe(false);
   expect(hasText('limite orientado')).toBe(false);
@@ -697,12 +703,12 @@ test('"Como fazer" shows the pt-BR text, all API images and the changed attribut
     hasText(
       'Imagem: OpenExerciseBase (CC BY-NC 4.0); parte do material da fonte pode ter sido gerada por IA',
     ),
-  ).toBe(true);
+  ).toBe(false);
   expect(
     hasText(
       'Adaptado de OpenExerciseBase (CC BY-NC 4.0). Nome e passos traduzidos para o português por Dra. Teste em 06/11/2026',
     ),
-  ).toBe(true);
+  ).toBe(false);
 });
 
 test('"Como fazer" fetches the library image for an older snapshot', async () => {
@@ -887,7 +893,7 @@ async function startCounted() {
 test('a counted item counts synthetic cycles up to the prescription (RN19)', async () => {
   await startCounted();
   expect(hasText('Contagem demonstrativa · não validada clinicamente')).toBe(
-    true,
+    false,
   );
   expect(hasButton('Contar repetição')).toBe(false);
   expect(hasButton('Contar manualmente')).toBe(true);
@@ -997,4 +1003,119 @@ test('cancelling the native session exit leaves the draft intact', async () => {
   expect(hasButton('Encerrar')).toBe(true);
   expect(mockSync.discardDraft).not.toHaveBeenCalled();
   expect(mockSync.finishDraft).not.toHaveBeenCalled();
+});
+
+// Plan of 2026-11-15, step 5 (Q-P2): system feedback per repetition, set and
+// item. Never during a pause (RN20) and never about the movement (RN18).
+const feedbackTexts = /^(Repetição|Série|Próximo exercício)/;
+
+function spyFeedback() {
+  const announce = jest
+    .spyOn(AccessibilityInfo, 'announceForAccessibility')
+    .mockImplementation(() => undefined);
+  const vibrate = jest
+    .spyOn(Vibration, 'vibrate')
+    .mockImplementation(() => undefined);
+  const announced = () =>
+    announce.mock.calls
+      .map(([message]) => message)
+      .filter(message => feedbackTexts.test(message));
+  return { announced, vibrate };
+}
+
+test('each touch repetition vibrates and is announced; a closed set is shown', async () => {
+  const { announced, vibrate } = spyFeedback();
+  await openFraming();
+  await press('Começar exercício');
+  expect(announced()).toEqual([]);
+  await press('Contar repetição');
+  expect(announced()).toEqual(['Repetição 1 de 3.']);
+  expect(vibrate).toHaveBeenCalledTimes(1);
+  expect(hasText('concluída')).toBe(false);
+  await press('Contar repetição');
+  await press('Contar repetição');
+  expect(announced().at(-1)).toBe('Repetição 3 de 3. Série 1 de 2 concluída.');
+  expect(vibrate).toHaveBeenCalledTimes(3);
+  expect(hasText('Série 1 de 2 concluída')).toBe(true);
+  // The next repetition replaces the notice.
+  await press('Contar repetição');
+  expect(hasText('Série 1 de 2 concluída')).toBe(false);
+  await press('Contar repetição');
+  await press('Contar repetição');
+  expect(announced().at(-1)).toBe('Repetição 3 de 3. Série 2 de 2 concluída.');
+  expect(hasText('Série 2 de 2 concluída')).toBe(true);
+  expect(vibrate).toHaveBeenCalledTimes(6);
+  // No movement description or correction in any message (RN18).
+  expect(announced().join(' ')).not.toMatch(/braço|cotovelo|posição|corrij/i);
+});
+
+test('a closed set stays full on screen during rest and pause', async () => {
+  let clock = Date.now();
+  jest.spyOn(Date, 'now').mockImplementation(() => clock);
+  const showsRepetition = (label: string) =>
+    app.root.findAll(node => node.props.accessibilityLabel === label).length >
+    0;
+  await startGuided();
+  for (let i = 0; i < 3; i += 1) {
+    await press('Contar repetição');
+  }
+  expect(hasText('Descanso: 30 s')).toBe(true);
+  expect(showsRepetition('Repetição 3 de 3')).toBe(true);
+  expect(hasText('Série 1 de 2')).toBe(true);
+  await press('Pausar');
+  expect(showsRepetition('Repetição 3 de 3')).toBe(true);
+  expect(hasText('Série 1 de 2')).toBe(true);
+  await press('Continuar exercício');
+  clock += 31000;
+  await act(() => new Promise(resolve => setTimeout(resolve, 1100)));
+  expect(showsRepetition('Repetição 0 de 3')).toBe(true);
+  expect(hasText('Série 2 de 2')).toBe(true);
+});
+
+test('the last set stays full when the workout is completed', async () => {
+  await openFraming();
+  await press('Começar exercício');
+  for (let i = 0; i < 6; i += 1) {
+    await press('Contar repetição');
+  }
+  expect(hasText('Você fez tudo o que foi prescrito.')).toBe(true);
+  expect(
+    app.root.findAll(
+      node => node.props.accessibilityLabel === 'Repetição 3 de 3',
+    ).length,
+  ).toBeGreaterThan(0);
+  expect(hasText('Série 2 de 2')).toBe(true);
+});
+
+test('the next item is shown and announced after the rest', async () => {
+  const { announced } = spyFeedback();
+  let clock = Date.now();
+  jest.spyOn(Date, 'now').mockImplementation(() => clock);
+  await startGuided();
+  for (let i = 0; i < 6; i += 1) {
+    if (!hasButton('Contar repetição')) {
+      clock += 31000;
+      await act(() => new Promise(resolve => setTimeout(resolve, 1100)));
+    }
+    await press('Contar repetição');
+  }
+  expect(hasText('Série 2 de 2 concluída')).toBe(true);
+  clock += 31000;
+  await act(() => new Promise(resolve => setTimeout(resolve, 1100)));
+  expect(hasText('Exercício 2 de 2')).toBe(true);
+  expect(hasText('Próximo exercício: Second test exercise')).toBe(true);
+  expect(announced().at(-1)).toBe('Próximo exercício: Second test exercise.');
+});
+
+test('camera repetitions get the same feedback, and none while paused (RN20)', async () => {
+  const { announced, vibrate } = spyFeedback();
+  await startCounted();
+  await press('Pausar');
+  await feed(syntheticCycle);
+  await press('Continuar exercício');
+  expect(announced()).toEqual([]);
+  expect(vibrate).not.toHaveBeenCalled();
+  await feed(syntheticCycle);
+  expect(announced()).toEqual(['Repetição 1 de 2.']);
+  expect(vibrate).toHaveBeenCalledTimes(1);
 });

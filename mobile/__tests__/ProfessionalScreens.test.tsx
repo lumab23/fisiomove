@@ -4,13 +4,7 @@ import {
   lastNativeAlert,
 } from '../test-utils/nativeAlerts';
 import React from 'react';
-import {
-  AccessibilityInfo,
-  Image,
-  Linking,
-  ScrollView,
-  Text,
-} from 'react-native';
+import { AccessibilityInfo, Image, ScrollView, Text } from 'react-native';
 import ReactTestRenderer, { act } from 'react-test-renderer';
 import { ApiError } from '../src/api/errors';
 import { appDependencies } from '../src/app/dependencies';
@@ -571,11 +565,19 @@ test('workout values start empty and a single allowed side needs no choice', asy
   expect(hasText('Rascunho salvo')).toBe(true);
 });
 
-const countingLabel = 'Contagem automática demonstrativa (flexão de cotovelo)';
+const countingLabel = 'Contagem pela câmera';
 const countingNotice =
   'Não validada clinicamente; os valores são de demonstração acadêmica.';
+const countingOn = 'Contagem pela câmera: ligada.';
+const countingOff = 'Contagem pela câmera: desligada.';
+const countingRepublish =
+  'Para o paciente receber a contagem pela câmera, salve e publique o treino de novo.';
+const unpublishedCounting =
+  'A contagem pela câmera só chega ao paciente depois que o treino for publicado.';
 
-test('the editor no longer offers automatic counting; new items go without it', async () => {
+// Plan of 2026-11-15, step 4 (Q-P1 = c1): per item, off by default, visible
+// state and a republish warning.
+test('the editor offers camera counting per one-sided item, off by default', async () => {
   services.exercises.list.mockResolvedValue(
     pageOf([{ ...exercise, allowed_sides: ['left', 'bilateral'] }]),
   );
@@ -583,26 +585,83 @@ test('the editor no longer offers automatic counting; new items go without it', 
   await openPatient();
   await press('Criar treino');
   await selectExercise();
-  expect(pressables(countingLabel)).toHaveLength(0);
+  const [checkbox] = pressables(countingLabel);
+  expect(checkbox.props.accessibilityRole).toBe('checkbox');
+  // No side yet: it cannot be turned on.
+  expect(checkbox.props.accessibilityState).toEqual({
+    checked: false,
+    disabled: true,
+  });
+  expect(hasText('Escolha o lado esquerdo ou direito para ativar.')).toBe(true);
+  expect(hasText(countingOff)).toBe(true);
   expect(hasText(countingNotice)).toBe(false);
-  expect(hasText('Escolha o lado esquerdo ou direito para ativar.')).toBe(
-    false,
-  );
-  // More than one allowed side: the physiotherapist chooses it.
-  expect(pressables('Lado esquerdo')).toHaveLength(1);
-  expect(pressables('Os dois lados')).toHaveLength(1);
+
+  await press('Os dois lados');
+  expect(pressables(countingLabel)[0].props.accessibilityState).toEqual({
+    checked: false,
+    disabled: true,
+  });
+  expect(
+    hasText(
+      'Disponível só para o lado esquerdo ou direito: a contagem acompanha um braço por vez.',
+    ),
+  ).toBe(true);
+
   await press('Lado esquerdo');
+  expect(pressables(countingLabel)[0].props.accessibilityState).toEqual({
+    checked: false,
+    disabled: false,
+  });
+  await press(countingLabel);
+  expect(pressables(countingLabel)[0].props.accessibilityState).toEqual({
+    checked: true,
+    disabled: false,
+  });
+  expect(hasText(countingOn)).toBe(true);
+  expect(hasText(countingNotice)).toBe(false);
+  expect(hasText(countingRepublish)).toBe(true);
+
   await fill('Séries', '3');
   await fill('Repetições por série', '12');
   await fill('Descanso (em segundos)', '30');
   await saveWorkout();
   expect(services.workouts.create).toHaveBeenCalledWith('patient-1', {
     instructions: null,
-    items: [expect.objectContaining({ side: 'left', counting_rule: null })],
+    items: [
+      expect.objectContaining({
+        side: 'left',
+        counting_rule: 'demo-elbow-flexion:v1',
+      }),
+    ],
   });
 });
 
-test('editing keeps an existing counting rule and the review shows the seal', async () => {
+test('switching to both sides turns camera counting off before saving', async () => {
+  services.exercises.list.mockResolvedValue(
+    pageOf([{ ...exercise, allowed_sides: ['left', 'bilateral'] }]),
+  );
+  services.workouts.create.mockResolvedValue(draftWorkout);
+  await openPatient();
+  await press('Criar treino');
+  await selectExercise();
+  await press('Lado esquerdo');
+  await press(countingLabel);
+  await press('Os dois lados');
+  expect(hasText(countingOff)).toBe(true);
+  expect(hasText(countingRepublish)).toBe(false);
+  await fill('Séries', '1');
+  await fill('Repetições por série', '5');
+  await fill('Descanso (em segundos)', '0');
+  await saveWorkout();
+  expect(services.workouts.create).toHaveBeenCalledWith('patient-1', {
+    instructions: null,
+    items: [
+      expect.objectContaining({ side: 'bilateral', counting_rule: null }),
+    ],
+  });
+});
+
+test('editing keeps an existing counting rule and the review shows its state', async () => {
   const counted: Workout = {
     ...draftWorkout,
     items: [
@@ -614,10 +673,15 @@ test('editing keeps an existing counting rule and the review shows the seal', as
   services.workouts.update.mockResolvedValue(counted);
   await openPatient();
   await press('Treino · Rascunho');
-  expect(hasText(`${countingLabel}: ativada.`)).toBe(true);
-  expect(hasText(countingNotice)).toBe(true);
+  expect(hasText(countingOn)).toBe(true);
+  expect(hasText(countingNotice)).toBe(false);
+  // A draft with the rule has not reached the patient yet.
+  expect(hasText(unpublishedCounting)).toBe(true);
   await press('Editar treino');
-  expect(pressables(countingLabel)).toHaveLength(0);
+  expect(pressables(countingLabel)[0].props.accessibilityState).toEqual({
+    checked: true,
+    disabled: false,
+  });
   await saveWorkout();
   expect(services.workouts.update).toHaveBeenCalledWith('workout-1', {
     instructions: null,
@@ -627,11 +691,30 @@ test('editing keeps an existing counting rule and the review shows the seal', as
   });
 });
 
-test('a review without the rule does not mention automatic counting', async () => {
+test('a published workout with the rule needs no republish warning', async () => {
+  const published: Workout = {
+    ...draftWorkout,
+    status: 'published',
+    published_at: '2026-11-02T12:00:00Z',
+    items: [
+      { ...draftWorkout.items[0], counting_rule: 'demo-elbow-flexion:v1' },
+    ],
+  };
+  services.workouts.listForPatient.mockResolvedValue(pageOf([published]));
+  services.workouts.get.mockResolvedValue(published);
+  await openPatient();
+  await press('Treino · Publicado');
+  expect(hasText(countingOn)).toBe(true);
+  expect(hasText(unpublishedCounting)).toBe(false);
+});
+
+test('a review without the rule shows camera counting as off', async () => {
   services.workouts.listForPatient.mockResolvedValue(pageOf([draftWorkout]));
   await openPatient();
   await press('Treino · Rascunho');
-  expect(hasText(countingLabel)).toBe(false);
+  expect(hasText(countingOff)).toBe(true);
+  expect(hasText(countingNotice)).toBe(false);
+  expect(hasText(unpublishedCounting)).toBe(false);
 });
 
 test('a library exercise without Portuguese text can be saved and uses the original name', async () => {
@@ -746,6 +829,7 @@ test('notes require content and an explicit visibility', async () => {
   expect(services.notes.create).toHaveBeenCalledWith('patient-1', {
     content: 'Anotação de teste.',
     visibility: 'professional_only',
+    emoji: null,
   });
 });
 
@@ -761,13 +845,14 @@ test('an existing note is edited with its visibility', async () => {
   expect(services.notes.update).toHaveBeenCalledWith('note-1', {
     content: 'Anotação de teste.',
     visibility: 'patient_visible',
+    emoji: null,
   });
 });
 
 test('monitoring shows the linked patient sessions and progress, without achievements', async () => {
   services.workouts.listForPatient.mockResolvedValue(pageOf([draftWorkout]));
   await openPatient();
-  await press('Ver sessões de progresso');
+  await press('Progresso');
   expect(hasText('Sessões concluídas: 1')).toBe(true);
   expect(hasText('Repetições: 36 de 36 prescritas')).toBe(true);
   expect(hasText('Treino concluído')).toBe(true);
@@ -790,7 +875,7 @@ test('monitoring without a selected patient and with no data shows empty states'
     completed_sessions: 0,
   });
   await press('Joana Teste');
-  await press('Ver sessões de progresso');
+  await press('Progresso');
   expect(hasText('Nenhuma sessão nesta semana')).toBe(true);
   expect(hasText('Nenhuma sessão registrada')).toBe(true);
   expect(hasText('conquista')).toBe(false);
@@ -915,13 +1000,10 @@ test('the reference library lists items with attribution', async () => {
   expect(hasText(usageNotice)).toBe(false);
   expect(hasText('Reference Item Test')).toBe(true);
   expect(hasText('Ombros, full body')).toBe(true);
-  expect(hasText('Fonte: Fonte de teste')).toBe(true);
-  expect(hasText('Licença: CC BY-NC 4.0')).toBe(true);
-  expect(hasText(attribution.changes)).toBe(true);
-  const open = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
-  await press('Abrir a licença CC BY-NC 4.0');
-  expect(open).toHaveBeenCalledWith(attribution.license_url);
-  open.mockRestore();
+  // Source and license are not shown in the app (2026-11-22).
+  expect(hasText('Fonte: Fonte de teste')).toBe(false);
+  expect(hasText('Licença: CC BY-NC 4.0')).toBe(false);
+  expect(hasText(attribution.changes)).toBe(false);
 });
 
 test('the fixed English notices of the library appear in Portuguese', async () => {
@@ -947,12 +1029,12 @@ test('the fixed English notices of the library appear in Portuguese', async () =
   });
   await openSettings('Biblioteca de referência');
   expect(hasText('Material de referência externo.')).toBe(false);
-  expect(hasText('Mostramos só alguns campos descritivos')).toBe(true);
+  expect(hasText('Mostramos só alguns campos descritivos')).toBe(false);
   expect(hasText('External reference material')).toBe(false);
   expect(hasText('Only selected descriptive fields')).toBe(false);
   await press('Reference Item Test');
   expect(hasText('Material de referência externo.')).toBe(false);
-  expect(hasText('Mostramos só alguns campos descritivos')).toBe(true);
+  expect(hasText('Mostramos só alguns campos descritivos')).toBe(false);
   expect(hasText('External reference material')).toBe(false);
   expect(hasText('Only selected descriptive fields')).toBe(false);
   expect(hasText('texto em inglês')).toBe(false);
@@ -960,10 +1042,8 @@ test('the fixed English notices of the library appear in Portuguese', async () =
 
 test('library search and the upper-limb shortcut filter on the server', async () => {
   await openSettings('Biblioteca de referência');
-  await fill('Buscar exercícios (em inglês)', '  raise ');
-  await act(async () =>
-    field('Buscar exercícios (em inglês)').props.onSubmitEditing(),
-  );
+  await fill('Buscar exercícios', '  raise ');
+  await act(async () => field('Buscar exercícios').props.onSubmitEditing());
   expect(services.exerciseLibrary.search).toHaveBeenLastCalledWith({
     query: 'raise',
     body_part: undefined,
@@ -1036,10 +1116,10 @@ test('library details show original steps, AI origin and no prescription values'
     false,
   );
   expect(hasText(usageNotice)).toBe(false);
-  expect(hasText('Texto de referência')).toBe(true);
-  expect(hasText('Conteúdo gerado por IA')).toBe(true);
+  expect(hasText('Texto de referência')).toBe(false);
+  expect(hasText('Conteúdo gerado por IA')).toBe(false);
   expect(hasText('Situação de revisão na fonte: accepted_with_edits')).toBe(
-    true,
+    false,
   );
   const steps = texts();
   expect(steps.indexOf('First step text.')).toBeLessThan(
@@ -1052,7 +1132,7 @@ test('library details show original steps, AI origin and no prescription values'
         node.props.children === 'First step text.',
     ).length,
   ).toBeGreaterThan(0);
-  expect(hasText('Fonte: Fonte de teste')).toBe(true);
+  expect(hasText('Fonte: Fonte de teste')).toBe(false);
   for (const label of [
     'Adicionar e usar neste treino',
     'Salvar rascunho',
@@ -1080,7 +1160,7 @@ test('library details from a professional author do not claim AI', async () => {
   await openSettings('Biblioteca de referência');
   await press('Reference Item Test');
   expect(hasText('Conteúdo gerado por IA')).toBe(false);
-  expect(hasText('Autoria informada pela fonte: professional')).toBe(true);
+  expect(hasText('Autoria informada pela fonte: professional')).toBe(false);
 });
 
 test('settings is the third tab with profile, library and sign out', async () => {
@@ -1140,7 +1220,7 @@ test('adding to the catalog requires an explicit side choice', async () => {
   );
   expect(hasText('Adicionado ao catálogo por você')).toBe(true);
   expect(pressables('Adicionar ao catálogo')).toHaveLength(0);
-  expect(hasText('Fonte: Fonte de teste')).toBe(true);
+  expect(hasText('Fonte: Fonte de teste')).toBe(false);
 });
 
 test.each([
@@ -1158,7 +1238,9 @@ test.each([
   await press('Reference Item Test');
   expect(hasText(seal)).toBe(true);
   expect(pressables('Adicionar ao catálogo')).toHaveLength(0);
-  expect(hasText('Fonte: Fonte de teste')).toBe(true);
+  // The library detail has no translation button (2026-11-24).
+  expect(pressables('Tradução em português')).toHaveLength(0);
+  expect(hasText('Fonte: Fonte de teste')).toBe(false);
 });
 
 test.each([
@@ -1335,31 +1417,66 @@ test('adding to the catalog sends the pt-BR text only with both fields', async (
   );
 });
 
-test('the translation of a catalog exercise is edited with the original beside it', async () => {
+test('a translated library item shows only Portuguese and adds without a form', async () => {
+  services.exerciseLibrary.search.mockResolvedValue({
+    ...libraryPage,
+    items: libraryPage.items.map(item => ({
+      ...item,
+      name_pt_br: 'Item traduzido de teste',
+    })),
+  });
   services.exerciseLibrary.get.mockResolvedValue({
     ...libraryDetail,
-    catalog_exercise: {
-      exercise_id: 'exercise-imported',
-      approval_status: 'approved',
-      added_by_me: false,
-    },
+    name_pt_br: 'Item traduzido de teste',
+    instructions_pt_br: [
+      { step_number: 2, description: 'Segundo passo traduzido.' },
+      { step_number: 1, description: 'Primeiro passo traduzido.' },
+    ],
   });
-  services.exercises.updateLocalization.mockResolvedValue(translatedExercise);
   await openSettings('Biblioteca de referência');
-  await press('Reference Item Test');
-  await press('Tradução em português');
-  expect(selectedTab()).toBe('Configurações');
+  expect(hasText('Reference Item Test')).toBe(false);
+  await press('Item traduzido de teste');
+  const steps = texts();
+  expect(steps.indexOf('Primeiro passo traduzido.')).toBeLessThan(
+    steps.indexOf('Segundo passo traduzido.'),
+  );
+  expect(hasText('First step text.')).toBe(false);
+  expect(hasText('Texto de referência')).toBe(false);
+  expect(hasText('Nome original')).toBe(false);
+  expect(hasText('Texto em português (opcional)')).toBe(false);
+
+  await press('Lado direito');
+  await press('Adicionar ao catálogo');
+  expect(services.exerciseLibrary.addToCatalog).toHaveBeenCalledWith(
+    'EX-test-1',
+    ['right'],
+  );
+});
+
+test('the translation of a catalog exercise is edited with the original beside it', async () => {
+  services.exercises.list.mockResolvedValue(pageOf([importedExercise]));
+  services.exercises.get.mockResolvedValue(importedExercise);
+  services.exercises.updateLocalization.mockResolvedValue(translatedExercise);
+  await openPatient();
+  await press('Criar treino');
+  await selectExercise('Reference Item Test');
+  await press('Editar nome do exercício');
   expect(services.exercises.get).toHaveBeenCalledWith('exercise-imported');
   expect(hasText('Texto de referência')).toBe(true);
   expect(hasText('1. First step text.')).toBe(true);
   expect(hasText(republish)).toBe(true);
 
+  // The translation is optional (f1deb19), but one field alone is an error.
+  await fill('Nome em português (opcional)', 'Item de referência de teste');
   await press('Salvar tradução');
-  expect(hasText('Escreva o nome em português.')).toBe(true);
+  expect(
+    hasText(
+      'Escreva também os passos em português, ou deixe os dois campos vazios.',
+    ),
+  ).toBe(true);
   expect(services.exercises.updateLocalization).not.toHaveBeenCalled();
 
-  await fill('Nome em português', 'Item de referência de teste');
-  await fill('Passos em português', 'Primeiro passo de teste.');
+  await fill('Passos em português (opcional)', 'Primeiro passo de teste.');
   await press('Salvar tradução');
   expect(services.exercises.updateLocalization).toHaveBeenCalledWith(
     'exercise-imported',
@@ -1372,25 +1489,19 @@ test('the translation of a catalog exercise is edited with the original beside i
 });
 
 test('an existing translation is prefilled and a 404 is explained', async () => {
+  services.exercises.list.mockResolvedValue(pageOf([translatedExercise]));
   services.exercises.get.mockResolvedValue(translatedExercise);
   services.exercises.updateLocalization.mockRejectedValueOnce(
     new ApiError('not_found', 'x', 404, 'exercise_not_found'),
   );
-  services.exerciseLibrary.get.mockResolvedValue({
-    ...libraryDetail,
-    catalog_exercise: {
-      exercise_id: 'exercise-imported',
-      approval_status: 'approved',
-      added_by_me: true,
-    },
-  });
-  await openSettings('Biblioteca de referência');
-  await press('Reference Item Test');
-  await press('Tradução em português');
-  expect(field('Nome em português').props.value).toBe(
+  await openPatient();
+  await press('Criar treino');
+  await selectExercise('Item de referência de teste');
+  await press('Editar nome do exercício');
+  expect(field('Nome em português (opcional)').props.value).toBe(
     'Item de referência de teste',
   );
-  expect(field('Passos em português').props.value).toBe(
+  expect(field('Passos em português (opcional)').props.value).toBe(
     'Primeiro passo de teste.\nSegundo passo de teste.',
   );
   expect(hasText('Tradução atual feita por Dra. Teste.')).toBe(true);
@@ -1406,9 +1517,7 @@ test('the editor card shows the pt-BR name and the pencil opens the name page', 
   services.exercises.list.mockResolvedValue(pageOf([translatedExercise]));
   await openPatient();
   await press('Criar treino');
-  await selectExercise(
-    'Item de referência de teste (original: Reference Item Test)',
-  );
+  await selectExercise('Item de referência de teste');
   // Only the name and the prescription fields: no steps, images or source.
   expect(hasText('Item de referência de teste')).toBe(true);
   expect(pressables('Ver orientações do exercício')).toHaveLength(0);
@@ -1462,7 +1571,7 @@ test('the review shows the snapshot pt-BR name, the original and the image', asy
   await openPatient();
   await press('Treino · Rascunho');
   expect(hasText('Item de referência de teste')).toBe(true);
-  expect(hasText('Nome da biblioteca: Reference Item Test')).toBe(true);
+  expect(hasText('Nome da biblioteca: Reference Item Test')).toBe(false);
   expect(
     app.root.findAllByType(Image).map(node => node.props.accessibilityLabel),
   ).toEqual(['Imagem 1 de 1 do exercício Item de referência de teste']);
@@ -1552,7 +1661,9 @@ test('follow-up updates the exclusive workout action after creation and removal'
   services.workouts.create.mockResolvedValue(draftWorkout);
   await openPatient();
   expect(pressables('Criar treino')).toHaveLength(1);
-  expect(pressables('Ver sessões de progresso')).toHaveLength(0);
+  // Progress is always reachable once the workouts loaded, even before the
+  // first workout exists (follow-up layout from f1deb19).
+  expect(pressables('Progresso')).toHaveLength(1);
   await press('Criar treino');
   await selectExercise();
   await press('Lado esquerdo');
@@ -1563,15 +1674,16 @@ test('follow-up updates the exclusive workout action after creation and removal'
   await saveWorkout();
   await press('Voltar para Paciente');
   expect(pressables('Criar treino')).toHaveLength(0);
-  expect(pressables('Ver sessões de progresso')).toHaveLength(1);
-  await press('Ver sessões de progresso');
+  expect(pressables('Criar outro treino')).toHaveLength(1);
+  expect(pressables('Progresso')).toHaveLength(1);
+  await press('Progresso');
   expect(services.sessions.listForPatient).toHaveBeenCalledWith('patient-1', {
     page_size: 10,
   });
   services.workouts.listForPatient.mockResolvedValue(pageOf([]));
   await press('Voltar para Joana Teste');
   expect(pressables('Criar treino')).toHaveLength(1);
-  expect(pressables('Ver sessões de progresso')).toHaveLength(0);
+  expect(pressables('Criar outro treino')).toHaveLength(0);
 });
 
 test('follow-up does not assume an empty workout list during loading or failure', async () => {
@@ -1580,13 +1692,13 @@ test('follow-up does not assume an empty workout list during loading or failure'
   );
   await openPatient();
   expect(pressables('Criar treino')).toHaveLength(0);
-  expect(pressables('Ver sessões de progresso')).toHaveLength(0);
+  expect(pressables('Progresso')).toHaveLength(0);
   services.workouts.listForPatient.mockImplementation(
     () => new Promise(() => undefined),
   );
   await press('Tentar novamente');
   expect(pressables('Criar treino')).toHaveLength(0);
-  expect(pressables('Ver sessões de progresso')).toHaveLength(0);
+  expect(pressables('Progresso')).toHaveLength(0);
 });
 
 test('patient deletion uses a native destructive confirmation and preserves error feedback', async () => {
@@ -1625,11 +1737,11 @@ test('library search debounces typing, resets pagination and cancels drafts on c
       expect.objectContaining({ page: 2 }),
     );
     const before = services.exerciseLibrary.search.mock.calls.length;
-    await fill('Buscar exercícios (em inglês)', 'r');
+    await fill('Buscar exercícios', 'r');
     await act(async () => {
       jest.advanceTimersByTime(200);
     });
-    await fill('Buscar exercícios (em inglês)', 'raise');
+    await fill('Buscar exercícios', 'raise');
     await act(async () => {
       jest.advanceTimersByTime(349);
     });
@@ -1914,7 +2026,7 @@ test('creates another workout for the same patient without replacing existing wo
   services.workouts.get.mockResolvedValue(second);
   await openPatient();
   expect(pressables('Treino · Rascunho')).toHaveLength(1);
-  expect(pressables('Ver sessões de progresso')).toHaveLength(1);
+  expect(pressables('Progresso')).toHaveLength(1);
   await press('Criar outro treino');
   expect(hasText('Adicione os exercícios do treino')).toBe(true);
   await selectExercise();

@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   Animated,
   AppState,
+  Platform,
   Pressable,
   StatusBar,
   StyleSheet,
   Text,
+  Vibration,
   View,
 } from 'react-native';
 import {
@@ -27,6 +30,8 @@ import {
   type ActiveSession,
 } from '../../features/session/ActiveSession';
 import { useSessionResult } from '../../features/session/useSessionResult';
+import { executionFeedback } from '../../features/session/executionFeedback';
+import type { SessionExecutionSnapshot } from '../../features/session/SessionExecution';
 import { LocalPoseCamera } from '../../features/vision/LocalPoseCamera';
 import { MovementEngine } from '../../features/exercise-engine/MovementEngine';
 import {
@@ -51,14 +56,12 @@ import {
   typography,
 } from '../../theme/theme';
 import { Button, EmptyState } from '../../ui';
-import {
-  exerciseText,
-  sideLabels,
-  textLanguage,
-} from './workoutText';
+import { exerciseText, sideLabels, textLanguage } from './workoutText';
 
 /** Screen refresh while active or resting; not a clinical value. */
 const CLOCK_REFRESH_MS = 1000;
+
+/** Last engine reading, shown only in development builds (DEC-012). */
 
 /**
  * Execution of the published workout: reads the in-memory session;
@@ -168,11 +171,52 @@ function Execution({ session }: { session: ActiveSession }) {
   const automaticCount =
     movementEngine !== null && progress?.manual_counting === false;
   const [framing, setFraming] = useState<FramingFeedback | null>(null);
-  const count = progress?.repetitions_in_current_set ?? 0;
   const goal = progress?.repetitions ?? item.repetitions;
   const sets = progress?.sets ?? item.sets;
-  const setNumber = Math.min((progress?.completed_sets ?? 0) + 1, sets);
+  const completedSets = progress?.completed_sets ?? 0;
+  // The session zeroes the counter when a set closes; until the next set
+  // starts, the screen keeps showing the set that was just finished.
+  const showingClosedSet =
+    completedSets > 0 &&
+    (snapshot.status === 'resting' ||
+      snapshot.status === 'completed' ||
+      (snapshot.status === 'paused' && snapshot.rest_remaining_ms > 0));
+  const count = showingClosedSet
+    ? goal
+    : (progress?.repetitions_in_current_set ?? 0);
+  const setNumber = showingClosedSet
+    ? completedSets
+    : Math.min(completedSets + 1, sets);
   const text = exerciseText(item);
+
+  // Repetition, set and next item feedback (Q-P2). The session decides what
+  // counts; nothing is told while paused (RN20) and nothing describes the
+  // movement (RN18).
+  const [notices, setNotices] = useState<string[]>([]);
+  const previousSnapshot = useRef<SessionExecutionSnapshot | null>(null);
+  const workoutItems = session.workout.items;
+  useEffect(() => {
+    const feedback = executionFeedback(
+      previousSnapshot.current,
+      snapshot,
+      index => {
+        const entry = workoutItems.find(
+          candidate => candidate.id === snapshot.items[index]?.workout_item_id,
+        );
+        return entry ? exerciseText(entry).name : `Exercício ${index + 1}`;
+      },
+    );
+    previousSnapshot.current = snapshot;
+    if (!feedback) {
+      return;
+    }
+    // Android would need the VIBRATE permission in the manifest (not added).
+    if (feedback.repetition && Platform.OS === 'ios') {
+      Vibration.vibrate();
+    }
+    AccessibilityInfo.announceForAccessibility(feedback.announcement);
+    setNotices(feedback.notices);
+  }, [snapshot, workoutItems]);
 
   // Pause, rest and manual counting freeze the engine (RN20, DEC-013).
   const engineRunning = automaticCount && snapshot.status === 'active';
@@ -256,11 +300,6 @@ function Execution({ session }: { session: ActiveSession }) {
               {text.name}
             </Text>
             <Text style={exercise.subtitle}>{sideLabels[item.side]}</Text>
-            {automaticCount ? (
-              <Text style={exercise.demoNotice}>
-                Contagem demonstrativa · não validada clinicamente
-              </Text>
-            ) : null}
           </View>
           <View style={exercise.controls}>
             {paused ? (
@@ -286,11 +325,8 @@ function Execution({ session }: { session: ActiveSession }) {
 
       <SafeAreaView edges={['bottom', 'left', 'right']} style={exercise.panel}>
         <View style={exercise.counterRow}>
-          <View
-            accessible
-            accessibilityLabel={`Repetição ${count} de ${goal}`}
-            accessibilityLiveRegion="polite"
-          >
+          {/* Counted repetitions are announced once by the feedback effect. */}
+          <View accessible accessibilityLabel={`Repetição ${count} de ${goal}`}>
             <Text style={exercise.counterLabel}>Repetição</Text>
             <View style={exercise.countLine}>
               <Animated.Text
@@ -318,10 +354,19 @@ function Execution({ session }: { session: ActiveSession }) {
             style={[exercise.barFill, { width: `${(count / goal) * 100}%` }]}
           />
         </View>
+        {notices.length ? (
+          <View style={exercise.notice}>
+            {notices.map(notice => (
+              <Text key={notice} style={exercise.noticeText}>
+                {notice}
+              </Text>
+            ))}
+          </View>
+        ) : null}
         {item.professional_guidance ? (
           <Text
             style={exercise.guidance}
-            numberOfLines={3}
+            numberOfLines={2}
             accessibilityLabel={`Orientação do profissional: ${item.professional_guidance}`}
           >
             {item.professional_guidance}
@@ -338,7 +383,7 @@ function Execution({ session }: { session: ActiveSession }) {
         {automaticCount && snapshot.status !== 'completed' ? (
           <Button
             secondary
-            icon="check"
+            compact
             label="Contar manualmente"
             accessibilityHint="Desliga a contagem pela câmera neste exercício. Depois, toque ao terminar cada repetição."
             disabled={snapshot.status !== 'active'}
@@ -364,7 +409,7 @@ function Execution({ session }: { session: ActiveSession }) {
               : snapshot.status === 'completed'
                 ? 'Você fez tudo o que foi prescrito.'
                 : automaticCount
-                  ? 'A câmera conta as repetições. Se preferir, toque em Contar manualmente.'
+                  ? 'A câmera conta as repetições sozinha.'
                   : 'Toque ao terminar cada repetição.'}
         </Text>
       </SafeAreaView>
@@ -467,9 +512,9 @@ const exercise = StyleSheet.create({
     borderTopRightRadius: radii.xl,
     marginTop: -radii.xl,
     paddingHorizontal: spacing.xl,
-    paddingTop: spacing.lg,
-    paddingBottom: spacing.md,
-    gap: spacing.md,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.sm,
+    gap: spacing.sm,
   },
   counterRow: {
     flexDirection: 'row',
@@ -526,6 +571,18 @@ const exercise = StyleSheet.create({
     color: colors.textMuted,
     fontFamily: fonts.regular,
     ...typography.caption,
+  },
+  notice: {
+    gap: spacing.xs,
+    padding: spacing.md,
+    borderRadius: radii.md,
+    backgroundColor: colors.successBackground,
+  },
+  noticeText: {
+    color: colors.success,
+    fontFamily: fonts.bold,
+    ...typography.bodySmall,
+    textAlign: 'center',
   },
   hint: {
     color: colors.textMuted,

@@ -5,6 +5,7 @@ import { StyleSheet, Text, View } from 'react-native';
 import { useRoute, type RouteProp } from '@react-navigation/native';
 import { friendlyErrorMessage } from '../../api/errors';
 import { appDependencies } from '../../app/dependencies';
+import { ExerciseImageGallery } from '../../components/ExerciseImageGallery';
 import { Screen } from '../../components/Screen';
 import type { UUID } from '../../contracts/common';
 import type { CountingMode } from '../../contracts/domain';
@@ -39,7 +40,9 @@ import { useSessionSync } from '../../sync/SessionSyncContext';
 import type { PublicSessionSyncStatus } from '../../sync/types';
 import { spacing } from '../../theme/theme';
 import {
+  exerciseImages,
   exerciseName,
+  exerciseSourceText,
   exerciseText,
   sideLabels,
   textLanguage,
@@ -67,8 +70,9 @@ function MissingSession() {
 
 /**
  * "Como fazer": the snapshot text (pt-BR when translated, otherwise the
- * original with a seal), the physiotherapist's guidance and the steps. No
- * corrective text is written by the app (RN18). Opening it pauses the session.
+ * original with a seal), its images, the physiotherapist's guidance, the
+ * steps and the source. No corrective text is written by the app (RN18).
+ * Opening it pauses the session.
  */
 export function MovementGuidanceScreen() {
   const { clientSessionId } = useSessionRoute();
@@ -109,6 +113,7 @@ function MovementGuidance({ session }: { session: ActiveSession }) {
         </Text>
         <Body>{sideLabels[item.side]}</Body>
       </Card>
+      <SessionExerciseImages item={item} name={content.name} />
       {guidance.length ? (
         <Card white title="Orientação do profissional">
           {guidance.map(text => (
@@ -133,6 +138,57 @@ function MovementGuidance({ session }: { session: ActiveSession }) {
       )}
     </Screen>
   );
+}
+
+/** Reuse the image saved with the prescription; fetch it for older snapshots. */
+function SessionExerciseImages({
+  item,
+  name,
+}: {
+  item: ReturnType<typeof currentWorkoutItem>;
+  name: string;
+}) {
+  const [images, setImages] = useState(() =>
+    exerciseImages(item.exercise_snapshot),
+  );
+
+  useEffect(() => {
+    let active = true;
+    const snapshotImages = exerciseImages(item.exercise_snapshot);
+    setImages(snapshotImages);
+    const fromLibrary = exerciseSourceText(item) !== null;
+    if (snapshotImages.length > 0 || !fromLibrary) {
+      return () => {
+        active = false;
+      };
+    }
+    if (!appDependencies.exercises) {
+      setImages([]);
+      return () => {
+        active = false;
+      };
+    }
+
+    Promise.resolve()
+      .then(() => appDependencies.exercises.get(item.exercise_id))
+      .then(
+        exercise => {
+          if (active) setImages(exercise ? exerciseImages(exercise) : []);
+        },
+        () => {
+          if (active) setImages([]);
+        },
+      );
+    return () => {
+      active = false;
+    };
+  }, [item]);
+
+  return images.length ? (
+    <ExerciseImageGallery images={images} exerciseName={name} />
+  ) : exerciseSourceText(item) ? (
+    <Body>Imagem não disponível para este exercício.</Body>
+  ) : null;
 }
 
 export function ConfirmExitScreen() {
@@ -264,7 +320,7 @@ function SessionSummary({ session }: { session: ActiveSession | null }) {
       <Text style={styles.demo}>
         {byTouchOnly
           ? 'As repetições foram contadas pelos seus toques.'
-          : 'A contagem pela câmera é uma demonstração, não validada clinicamente.'}
+          : 'As repetições foram contadas pela câmera.'}
       </Text>
     </Card>
   );
